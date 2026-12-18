@@ -1,16 +1,25 @@
 using System.Globalization;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Primitives;
 
 var bootTime = DateTimeOffset.Now;
 
-// 已知下次目標開啟時間：2026/12/13 04:14:40
-var nextTarget = DateTimeOffset.ParseExact(
-    "2026/12/13 04:14:40",
-    "yyyy/MM/dd HH:mm:ss",
-    CultureInfo.InvariantCulture);
+var (configDir, configFileName) = ResolveConfigurationSource(
+    AppContext.BaseDirectory,
+    "appsettings.json",
+    "appseting.json");
 
-// 反推基準開啟時間（減去 36 小時 15 分鐘）
-var anchorStartTime = nextTarget - TimeSpan.FromHours(36) - TimeSpan.FromMinutes(15);
-var clock = new PeriodicTargetClock(anchorStartTime, "對應狩獵場 / 城鎮地圖顯示提示");
+var configuration = new ConfigurationBuilder()
+    .SetBasePath(configDir)
+    .AddJsonFile(configFileName, optional: false, reloadOnChange: true)
+    .Build();
+
+var stateLock = new Lock();
+ClockConfig currentConfig = LoadClockConfig(configuration);
+PeriodicTargetClock clock = CreateClock(currentConfig, bootTime);
+string? configNotice = $"監聽來源：{Path.Combine(configDir, configFileName)}";
+int lastWidth = -1;
+int lastHeight = -1;
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -21,18 +30,44 @@ Console.CancelKeyPress += (_, e) =>
 
 Console.CursorVisible = false;
 
-int lastWidth = -1;
-int lastHeight = -1;
+IDisposable? reloadRegistration = ChangeToken.OnChange(
+    () => configuration.GetReloadToken(),
+    () =>
+    {
+        try
+        {
+            ClockConfig updatedConfig = LoadClockConfig(configuration);
+            PeriodicTargetClock updatedClock = CreateClock(updatedConfig, bootTime);
+
+            lock (stateLock)
+            {
+                currentConfig = updatedConfig;
+                clock = updatedClock;
+                configNotice = $"已於 {DateTimeOffset.Now:HH:mm:ss} 重新載入 {configFileName}";
+                lastWidth = -1;
+                lastHeight = -1;
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (stateLock)
+            {
+                configNotice = $"設定重載失敗（保留舊設定）：{ex.Message}";
+                lastWidth = -1;
+                lastHeight = -1;
+            }
+        }
+    });
 
 try
 {
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
 
-    RenderFullScreenFrame(clock, bootTime, ref lastWidth, ref lastHeight);
+    RenderSnapshot(ref clock, ref currentConfig, ref configNotice, bootTime, ref lastWidth, ref lastHeight, stateLock);
 
     while (await timer.WaitForNextTickAsync(cts.Token))
     {
-        RenderFullScreenFrame(clock, bootTime, ref lastWidth, ref lastHeight);
+        RenderSnapshot(ref clock, ref currentConfig, ref configNotice, bootTime, ref lastWidth, ref lastHeight, stateLock);
     }
 }
 catch (OperationCanceledException)
@@ -41,35 +76,205 @@ catch (OperationCanceledException)
 }
 finally
 {
+    reloadRegistration?.Dispose();
     Console.ResetColor();
     Console.CursorVisible = true;
     Console.WriteLine();
     Console.WriteLine("時鐘已停止。");
 }
 
+static (string Directory, string FileName) ResolveConfigurationSource(
+    string baseDir,
+    params string[] candidateFileNames)
+{
+    var dir = new DirectoryInfo(baseDir);
+    while (dir is not null)
+    {
+        if (dir.GetFiles("*.sln").Length > 0 || dir.GetFiles("*.csproj").Length > 0)
+        {
+            foreach (string fileName in candidateFileNames)
+            {
+                string fullPath = Path.Combine(dir.FullName, fileName);
+                if (File.Exists(fullPath))
+                {
+                    return (dir.FullName, fileName);
+                }
+            }
+        }
+        dir = dir.Parent;
+    }
+
+    foreach (string fileName in candidateFileNames)
+    {
+        string fullPath = Path.Combine(baseDir, fileName);
+        if (File.Exists(fullPath))
+        {
+            return (baseDir, fileName);
+        }
+    }
+
+    string searchedNames = string.Join(" / ", candidateFileNames);
+    throw new FileNotFoundException($"找不到設定檔（{searchedNames}）。", Path.Combine(baseDir, candidateFileNames[0]));
+}
+
+static void RenderSnapshot(
+    ref PeriodicTargetClock activeClock,
+    ref ClockConfig activeConfig,
+    ref string? notice,
+    DateTimeOffset bootTime,
+    ref int lastWidth,
+    ref int lastHeight,
+    Lock stateLock)
+{
+    PeriodicTargetClock snapshotClock;
+    ClockConfig snapshotConfig;
+    string? snapshotNotice;
+
+    lock (stateLock)
+    {
+        snapshotClock = activeClock;
+        snapshotConfig = activeConfig;
+        snapshotNotice = notice;
+    }
+
+    RenderFullScreenFrame(snapshotClock, snapshotConfig, bootTime, snapshotNotice, ref lastWidth, ref lastHeight);
+}
+
+static ClockConfig LoadClockConfig(IConfiguration configuration)
+{
+    ClockConfig? config = configuration.GetSection("ClockConfig").Get<ClockConfig>();
+    if (config is null || string.IsNullOrWhiteSpace(config.ReferenceTime))
+    {
+        throw new InvalidOperationException("缺少有效的 ClockConfig 設定區段或 ReferenceTime。");
+    }
+
+    return config;
+}
+
+static PeriodicTargetClock CreateClock(ClockConfig config, DateTimeOffset bootTime)
+{
+    TimeSpan activeDuration = TimeSpan.FromMinutes(Math.Max(config.ActiveDurationMinutes, 1));
+    TimeSpan cooldownAfterEnd = TimeSpan.FromHours(Math.Max(config.CooldownHours, 0));
+    TimeSpan warningLeadTime = TimeSpan.FromMinutes(Math.Max(config.WarningLeadMinutes, 0));
+    TimeSpan fullCycle = activeDuration + cooldownAfterEnd;
+
+    DateTimeOffset configuredAnchor = ParseReferenceTime(config.ReferenceTime, config.TimeZoneOffset);
+
+    DateTimeOffset anchorStartTime = config.IsServerBootTime && bootTime > configuredAnchor
+        ? AlignToTimeOfDay(bootTime, configuredAnchor)
+        : configuredAnchor;
+
+    DateTimeOffset? earliestTarget = config.WaitFullCycleOnBoot
+        ? bootTime + fullCycle
+        : null;
+
+    return new PeriodicTargetClock(
+        anchorStartTime: anchorStartTime,
+        locationHint: config.LocationHint,
+        activeDuration: activeDuration,
+        cooldownAfterEnd: cooldownAfterEnd,
+        warningLeadTime: warningLeadTime,
+        earliestTargetTime: earliestTarget);
+}
+
+static DateTimeOffset AlignToTimeOfDay(DateTimeOffset currentBootTime, DateTimeOffset templateTime)
+{
+    DateTimeOffset candidate = new DateTimeOffset(
+        currentBootTime.Year,
+        currentBootTime.Month,
+        currentBootTime.Day,
+        templateTime.Hour,
+        templateTime.Minute,
+        templateTime.Second,
+        templateTime.Offset);
+
+    return candidate <= currentBootTime ? candidate : candidate.AddDays(-1);
+}
+
+static DateTimeOffset ParseReferenceTime(string referenceTime, string timeZoneOffset)
+{
+    TimeSpan offset = ParseUtcOffset(timeZoneOffset);
+    DateTime localDt = DateTime.ParseExact(
+        referenceTime,
+        "yyyy/MM/dd HH:mm:ss",
+        CultureInfo.InvariantCulture);
+
+    return new DateTimeOffset(localDt, offset);
+}
+
+static TimeSpan ParseUtcOffset(string offsetText)
+{
+    if (string.IsNullOrWhiteSpace(offsetText) || offsetText.Equals("Z", StringComparison.OrdinalIgnoreCase))
+    {
+        return TimeSpan.Zero;
+    }
+
+    string normalized = offsetText.Trim();
+
+    if (normalized.Length == 3 && (normalized[0] == '+' || normalized[0] == '-'))
+    {
+        normalized += ":00";
+    }
+    else if (normalized.Length == 5 && (normalized[0] == '+' || normalized[0] == '-'))
+    {
+        normalized = normalized[..3] + ":" + normalized[3..];
+    }
+    else if (normalized.Length == 5 && char.IsDigit(normalized[0]))
+    {
+        normalized = "+" + normalized;
+    }
+    else if (normalized.Length == 2 && char.IsDigit(normalized[0]))
+    {
+        normalized = "+" + normalized + ":00";
+    }
+
+    if (normalized.StartsWith('-'))
+    {
+        return TimeSpan.ParseExact(normalized, @"\-hh\:mm", CultureInfo.InvariantCulture);
+    }
+
+    string unsignedPart = normalized.StartsWith('+') ? normalized[1..] : normalized;
+    return TimeSpan.ParseExact(unsignedPart, @"hh\:mm", CultureInfo.InvariantCulture);
+}
+
+static string FormatDuration(TimeSpan span)
+{
+    TimeSpan safe = span < TimeSpan.Zero ? TimeSpan.Zero : span;
+    int totalHours = (int)Math.Floor(safe.TotalHours);
+    return $"{totalHours:00} 小時 {safe.Minutes:00} 分 {safe.Seconds:00} 秒";
+}
+
 static void RenderFullScreenFrame(
     PeriodicTargetClock clock,
+    ClockConfig config,
     DateTimeOffset bootTime,
+    string? configNotice,
     ref int lastWidth,
     ref int lastHeight)
 {
     DateTimeOffset now = DateTimeOffset.Now;
-    var state = clock.Evaluate(now);
+    EventScheduleState state = clock.Evaluate(now);
 
-    TimeSpan diff = state.NextTargetTime - now;
-    if (diff < TimeSpan.Zero)
-    {
-        diff = TimeSpan.Zero;
-    }
-
-    int totalHours = (int)Math.Floor(diff.TotalHours);
-    string countdownText = $"{totalHours:00} 小時 {diff.Minutes:00} 分 {diff.Seconds:00} 秒";
+    string countdownText = FormatDuration(state.RemainingToTarget);
+    string phaseRemainingText = FormatDuration(state.RemainingInCurrentPhase);
 
     (string badge, string statusDesc, ConsoleColor statusColor, ConsoleColor countdownColor) = state.Phase switch
     {
-        EventPhase.Warning => ("[前 1 小時預告]", "即將刷新，請留意地圖提示", ConsoleColor.Yellow, ConsoleColor.Yellow),
-        EventPhase.Active => ("[開啟中]", "事件進行中（持續 15 分鐘）", ConsoleColor.Green, ConsoleColor.Green),
-        _ => ("[等待開啟]", "尚未進入前 1 小時預告區間", ConsoleColor.Cyan, ConsoleColor.Green)
+        EventPhase.Warning => (
+            $"[前 {config.WarningLeadMinutes} 分鐘預告]",
+            "即將刷新，請留意地圖提示",
+            ConsoleColor.Yellow,
+            ConsoleColor.Yellow),
+        EventPhase.Active => (
+            "[開啟中]",
+            $"事件進行中（本輪剩餘 {phaseRemainingText}）",
+            ConsoleColor.Green,
+            ConsoleColor.Green),
+        _ => (
+            "[等待開啟]",
+            $"尚未進入前 {config.WarningLeadMinutes} 分鐘預告區間",
+            ConsoleColor.Cyan,
+            ConsoleColor.Green)
     };
 
     int windowWidth;
@@ -87,6 +292,10 @@ static void RenderFullScreenFrame(
         Console.WriteLine($"目前狀態：{badge} {statusDesc}");
         Console.WriteLine($"地圖提示：{state.LocationHint}");
         Console.WriteLine($"距離下次開啟：{countdownText}");
+        if (!string.IsNullOrWhiteSpace(configNotice))
+        {
+            Console.WriteLine($"設定狀態：{configNotice}");
+        }
         return;
     }
 
@@ -97,7 +306,6 @@ static void RenderFullScreenFrame(
         lastHeight = windowHeight;
     }
 
-    // 保留最右側 1 格緩衝，避免寫滿最後一欄觸發自動折行
     int usableWidth = Math.Max(windowWidth - 1, 20);
     int innerWidth = Math.Max(usableWidth - 2, 10);
 
@@ -120,25 +328,28 @@ static void RenderFullScreenFrame(
         ("距離下次開啟：", countdownText, countdownColor, false, false)
     };
 
+    if (!string.IsNullOrWhiteSpace(configNotice))
+    {
+        rows.Add((string.Empty, string.Empty, ConsoleColor.Gray, false, true));
+        rows.Add(("設定狀態：", configNotice, ConsoleColor.DarkYellow, false, false));
+    }
+
     int availableMiddleRows = Math.Max(windowHeight - 3, rows.Count);
     int topBlankRows = Math.Max((availableMiddleRows - rows.Count) / 2, 0);
 
     Console.SetCursorPosition(0, 0);
 
-    // 1. 上邊框
     WriteTopBorder(" 深淵黑洞目標時鐘 ", usableWidth);
     Console.WriteLine();
 
     int currentRow = 1;
 
-    // 2. 上方空白填滿
     for (int i = 0; i < topBlankRows && currentRow < windowHeight - 1; i++, currentRow++)
     {
         WriteBlankFramedRow(usableWidth);
         Console.WriteLine();
     }
 
-    // 3. 置中主體內容
     foreach (var row in rows)
     {
         if (currentRow >= windowHeight - 1)
@@ -151,7 +362,6 @@ static void RenderFullScreenFrame(
         currentRow++;
     }
 
-    // 4. 下方空白填滿至倒數第 2 列
     while (currentRow < windowHeight - 1)
     {
         WriteBlankFramedRow(usableWidth);
@@ -159,7 +369,6 @@ static void RenderFullScreenFrame(
         currentRow++;
     }
 
-    // 5. 最底列邊框（不換行，避免把畫面往上推）
     if (windowHeight >= 2)
     {
         WriteBottomBorder(" 按 Ctrl + C 結束 ", usableWidth);
@@ -263,7 +472,6 @@ static void WriteCenteredContentRow(
 
 static int GetCharWidth(char ch)
 {
-    // ASCII 半形與 Unicode Box Drawing 框線字元多數佔 1 格寬
     if (ch <= 0x7F || (ch >= '\u2500' && ch <= '\u257F'))
     {
         return 1;
@@ -315,3 +523,13 @@ static string FitToWidth(string text, int maxWidth)
 
     return text[..index];
 }
+
+public sealed record ClockConfig(
+    string ReferenceTime,
+    string TimeZoneOffset,
+    bool IsServerBootTime,
+    bool WaitFullCycleOnBoot,
+    string LocationHint,
+    int ActiveDurationMinutes,
+    int CooldownHours,
+    int WarningLeadMinutes);

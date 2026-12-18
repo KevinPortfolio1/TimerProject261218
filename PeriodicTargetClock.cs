@@ -1,5 +1,3 @@
-using System;
-
 public enum EventPhase
 {
     Waiting,
@@ -17,35 +15,63 @@ public sealed record EventScheduleState(
 
 public sealed class PeriodicTargetClock
 {
-    private static readonly TimeSpan ActiveDuration = TimeSpan.FromMinutes(15);
-    private static readonly TimeSpan CooldownAfterEnd = TimeSpan.FromHours(36);
-    private static readonly TimeSpan WarningLeadTime = TimeSpan.FromHours(1);
-    private static readonly TimeSpan FullCycle = ActiveDuration + CooldownAfterEnd; // 36h 15m
-
     private readonly DateTimeOffset _anchorStartTime;
     private readonly string _locationHint;
+    private readonly TimeSpan _activeDuration;
+    private readonly TimeSpan _cooldownAfterEnd;
+    private readonly TimeSpan _warningLeadTime;
+    private readonly TimeSpan _fullCycle;
+    private readonly DateTimeOffset? _earliestTargetTime;
 
-    public PeriodicTargetClock(DateTimeOffset anchorStartTime, string locationHint)
+    public PeriodicTargetClock(
+        DateTimeOffset anchorStartTime,
+        string locationHint,
+        TimeSpan activeDuration,
+        TimeSpan cooldownAfterEnd,
+        TimeSpan warningLeadTime,
+        DateTimeOffset? earliestTargetTime = null)
     {
+        if (activeDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(activeDuration), "事件持續時間必須大於 0。");
+        }
+
+        if (cooldownAfterEnd < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(cooldownAfterEnd), "冷卻時間不可小於 0。");
+        }
+
+        if (warningLeadTime < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(warningLeadTime), "預告提前時間不可小於 0。");
+        }
+
         _anchorStartTime = anchorStartTime;
         _locationHint = locationHint;
+        _activeDuration = activeDuration;
+        _cooldownAfterEnd = cooldownAfterEnd;
+        _warningLeadTime = warningLeadTime;
+        _fullCycle = activeDuration + cooldownAfterEnd;
+        _earliestTargetTime = earliestTargetTime;
     }
 
     public EventScheduleState Evaluate(DateTimeOffset now)
     {
         long elapsedTicks = (now - _anchorStartTime).Ticks;
-        long cycleTicks = FullCycle.Ticks;
-        long cycleIndex = (long)Math.Floor((double)elapsedTicks / cycleTicks);
+        long cycleTicks = _fullCycle.Ticks;
+
+        long cycleIndex = elapsedTicks >= 0
+            ? elapsedTicks / cycleTicks
+            : -((-elapsedTicks + cycleTicks - 1) / cycleTicks);
 
         long offsetTicks = checked(cycleIndex * cycleTicks);
         DateTimeOffset cycleStart = _anchorStartTime + TimeSpan.FromTicks(offsetTicks);
-        DateTimeOffset activeEnd = cycleStart + ActiveDuration;
-        DateTimeOffset warningStart = cycleStart - WarningLeadTime;
+        DateTimeOffset activeEnd = cycleStart + _activeDuration;
+        DateTimeOffset warningStart = cycleStart - _warningLeadTime;
 
-        // 1. 目前正在開啟中（15 分鐘內）
         if (now >= cycleStart && now < activeEnd)
         {
-            DateTimeOffset nextTarget = cycleStart + FullCycle;
+            DateTimeOffset nextTarget = AlignEarliestTarget(cycleStart + _fullCycle);
             return new EventScheduleState(
                 EventPhase.Active,
                 cycleStart,
@@ -55,24 +81,24 @@ public sealed class PeriodicTargetClock
                 $"【進行中】{_locationHint}");
         }
 
-        // 2. 進入出現前 1 小時預告區間
         if (now >= warningStart && now < cycleStart)
         {
+            DateTimeOffset target = AlignEarliestTarget(cycleStart);
             return new EventScheduleState(
                 EventPhase.Warning,
                 warningStart,
-                cycleStart,
-                cycleStart - now, // 目標時間 - 目前時間
+                target,
+                target - now,
                 cycleStart - now,
                 $"【預告提示】即將出現在 {_locationHint}");
         }
 
-        // 3. 等待開啟：若 now 早於本輪 warningStart，目標就是本輪 cycleStart；否則就是下一輪 cycleStart + FullCycle
-        DateTimeOffset nextTargetStart = now < warningStart
+        DateTimeOffset rawTargetStart = now < warningStart
             ? cycleStart
-            : cycleStart + FullCycle;
+            : cycleStart + _fullCycle;
 
-        TimeSpan diffToTarget = nextTargetStart - now; // 目標時間 - 目前時間
+        DateTimeOffset nextTargetStart = AlignEarliestTarget(rawTargetStart);
+        TimeSpan diffToTarget = nextTargetStart - now;
 
         return new EventScheduleState(
             EventPhase.Waiting,
@@ -81,5 +107,18 @@ public sealed class PeriodicTargetClock
             diffToTarget,
             diffToTarget,
             $"目標地點：{_locationHint}");
+    }
+
+    private DateTimeOffset AlignEarliestTarget(DateTimeOffset candidateTarget)
+    {
+        if (!_earliestTargetTime.HasValue || candidateTarget >= _earliestTargetTime.Value)
+        {
+            return candidateTarget;
+        }
+
+        long diffTicks = (_earliestTargetTime.Value - candidateTarget).Ticks;
+        long cycleTicks = _fullCycle.Ticks;
+        long steps = (diffTicks + cycleTicks - 1) / cycleTicks;
+        return candidateTarget + TimeSpan.FromTicks(checked(steps * cycleTicks));
     }
 }
